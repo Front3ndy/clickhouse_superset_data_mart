@@ -1,0 +1,162 @@
+services:
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8.12
+    hostname: clickhouse
+    environment:
+      CLICKHOUSE_DB: dwh
+      CLICKHOUSE_USER: dwh_user
+      CLICKHOUSE_PASSWORD: password
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ports:
+      - "8123:8123"
+      - "9000:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./init_db.sql:/docker-entrypoint-initdb.d/init_db.sql
+    healthcheck:
+      test: ["CMD", "clickhouse-client", "--user", "${CLICKHOUSE_USER:-dwh_user}", "--password", "${CLICKHOUSE_PASSWORD:-password}", "--query", "SELECT 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    networks:
+      - analytics-network
+
+  redis:
+    image: redis:7.4-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - analytics-network
+    restart: always
+
+  postgres:
+    image: postgres:16.8-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-superset}
+      POSTGRES_USER: ${POSTGRES_USER:-superset}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-superset}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-superset} -d ${POSTGRES_DB:-superset}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - analytics-network
+    restart: always
+
+  data-loader:
+    image: python:3.12-slim
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+    volumes:
+      - ./loader:/app/scripts
+      - ./generated_data:/app/scripts/generated_data
+    working_dir: /app/scripts
+    command: >
+      bash -c "pip install clickhouse-connect==1.6.0 && python loader.py"
+    networks:
+      - analytics-network
+
+  superset-init:
+    build:
+      context: ./superset
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      clickhouse:
+        condition: service_healthy
+      data-loader:
+        condition: service_completed_successfully
+    volumes:
+      - superset_home:/app/superset_home
+      - ./assets:/app/assets
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-YOUR_SECRET_KEY_HERE}
+      SQLALCHEMY_DATABASE_URI: postgresql+psycopg2://${POSTGRES_USER:-superset}:${POSTGRES_PASSWORD:-superset}@postgres:5432/${POSTGRES_DB:-superset}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    command:
+      - sh
+      - -c
+      - |
+        echo "Обновление базы данных superset"
+        superset db upgrade
+
+        echo "Создание пользователя администратора - admin"
+        superset fab create-admin \
+          --username admin \
+          --firstname Superset \
+          --lastname Admin \
+          --email admin@superset.com \
+          --password admin || true
+
+        echo "Инициализация"
+        superset init
+
+        MARKER="/app/superset_home/.assets_imported"
+        if [ -f "$$MARKER" ]; then
+            echo "Дашборды уже импортированы"
+            exit 0
+        fi
+
+        echo "Преднастройка подключения к Clickhouse"
+        superset set_database_uri \
+          -d "dwh" \
+          -u "clickhousedb://dwh_user:password@clickhouse:8123/dwh" || true
+
+        echo "Импорт дашбордов"
+        for file in /app/assets/dashboards/*.zip; do
+            [ -f "$$file" ] || continue
+            echo "Импортируем $$file"
+            superset import-dashboards -p "$$file" -u admin
+        done
+
+        touch "$$MARKER"
+        echo "Инициализация полностью завершена"
+    networks:
+      - analytics-network
+
+  superset:
+    build:
+      context: ./superset
+      dockerfile: Dockerfile
+    depends_on:
+      clickhouse:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      superset-init:
+        condition: service_completed_successfully
+    ports:
+      - "8088:8088"
+    volumes:
+      - superset_home:/app/superset_home
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:-YOUR_SECRET_KEY_HERE}
+      SQLALCHEMY_DATABASE_URI: postgresql+psycopg2://${POSTGRES_USER:-superset}:${POSTGRES_PASSWORD:-superset}@postgres:5432/${POSTGRES_DB:-superset}
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+    networks:
+      - analytics-network
+    restart: always
+
+networks:
+  analytics-network:
+    driver: bridge
+
+volumes:
+  clickhouse_data:
+  clickhouse_logs:
+  postgres_data:
+  superset_home:

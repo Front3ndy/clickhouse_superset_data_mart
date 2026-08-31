@@ -1,0 +1,4 @@
+
+CLICKHOUSE_DB = 'test'
+CLICKHOUSE_USER = 'user'
+CLICKHOUSE_PASSWORD = 'password_secret_123'
